@@ -11,8 +11,8 @@ android {
         applicationId = "com.amarcompanion.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = System.getenv("ANDROID_VERSION_CODE")?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+        versionName = System.getenv("ANDROID_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.0.0"
         buildConfigField("String", "COMPANION_URL", "\"https://ais-pre-aqr652gdzpbbjgkmigblkp-708286566774.asia-southeast1.run.app\"")
     }
 
@@ -20,9 +20,25 @@ android {
         buildConfig = true
     }
 
+    signingConfigs {
+        val ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
+        val ksPass = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+        val kAlias = System.getenv("ANDROID_KEY_ALIAS")
+        val kPass = System.getenv("ANDROID_KEY_PASSWORD")
+        if (!ksPath.isNullOrBlank() && !ksPass.isNullOrBlank() && !kAlias.isNullOrBlank() && !kPass.isNullOrBlank()) {
+            create("release") {
+                storeFile = file(ksPath)
+                storePassword = ksPass
+                keyAlias = kAlias
+                keyPassword = kPass
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.findByName("release")
         }
     }
 

@@ -18,6 +18,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Message
+import android.os.PowerManager
 import android.provider.AlarmClock
 import android.provider.CalendarContract
 import android.provider.ContactsContract
@@ -25,6 +26,8 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.telecom.TelecomManager
 import android.telephony.SmsManager
+import android.speech.tts.TextToSpeech
+import java.util.Locale
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
@@ -49,6 +52,47 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var nativeTts: TextToSpeech? = null
+    @Volatile private var nativeTtsReady: Boolean = false
+    @Volatile private var pendingTtsText: String? = null
+    @Volatile private var pendingAssistantInvoke: Boolean = false
+    private var webPageReady: Boolean = false
+
+    private val bgVoiceReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != "com.amarcompanion.BG_VOICE_CHANGED") return
+            val running = intent.getBooleanExtra("running", false)
+            runOnUiThread {
+                if (::webView.isInitialized) {
+                    webView.evaluateJavascript(
+                        "window.dispatchEvent(new CustomEvent('amar-bg-voice-changed', { detail: { running: $running } }))",
+                        null
+                    )
+                }
+            }
+        }
+    }
+
+    private fun isAssistantLaunchIntent(intent: Intent?): Boolean {
+        if (intent == null) return false
+        val act = intent.action ?: ""
+        return act == Intent.ACTION_ASSIST ||
+            act == Intent.ACTION_VOICE_COMMAND ||
+            intent.getBooleanExtra("invoke_assistant", false)
+    }
+
+    private fun dispatchAssistantInvoke() {
+        if (!::webView.isInitialized || !webPageReady) {
+            pendingAssistantInvoke = true
+            return
+        }
+        runOnUiThread {
+            webView.evaluateJavascript(
+                "window.dispatchEvent(new CustomEvent('amar-assistant-invoke'))",
+                null
+            )
+        }
+    }
 
     private val deviceEventReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -171,6 +215,10 @@ class MainActivity : AppCompatActivity() {
                     Manifest.permission.RECORD_AUDIO
                 ) == PackageManager.PERMISSION_GRANTED
                 if (!hasMic) return false
+                getSharedPreferences("amar_prefs", Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean("bg_auto_start", true)
+                    .apply()
                 val svcIntent = Intent(this@MainActivity, CompanionBackgroundVoiceService::class.java).apply {
                     action = CompanionBackgroundVoiceService.ACTION_START
                 }
@@ -188,6 +236,10 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun stopBackgroundVoice(): Boolean {
             return try {
+                getSharedPreferences("amar_prefs", Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean("bg_auto_start", false)
+                    .apply()
                 val svcIntent = Intent(this@MainActivity, CompanionBackgroundVoiceService::class.java).apply {
                     action = CompanionBackgroundVoiceService.ACTION_STOP
                 }
@@ -212,6 +264,169 @@ class MainActivity : AppCompatActivity() {
                     startActivity(Intent(Settings.ACTION_SETTINGS))
                 }
             }
+        }
+
+        @JavascriptInterface
+        fun speakAloud(rawText: String): Boolean {
+            val clean = rawText.trim().take(1200)
+            if (clean.isEmpty()) return false
+            runOnUiThread {
+                try {
+                    if (nativeTts == null) {
+                        pendingTtsText = clean
+                        nativeTts = TextToSpeech(this@MainActivity) { status ->
+                            if (status == TextToSpeech.SUCCESS) {
+                                nativeTtsReady = true
+                                val tts = nativeTts
+                                if (tts != null) {
+                                    val bd = Locale("bn", "BD")
+                                    val resBd = tts.setLanguage(bd)
+                                    if (resBd == TextToSpeech.LANG_MISSING_DATA || resBd == TextToSpeech.LANG_NOT_SUPPORTED) {
+                                        val resIn = tts.setLanguage(Locale("bn", "IN"))
+                                        if (resIn == TextToSpeech.LANG_MISSING_DATA || resIn == TextToSpeech.LANG_NOT_SUPPORTED) {
+                                            tts.language = Locale.getDefault()
+                                        }
+                                    }
+                                    val queued = pendingTtsText
+                                    pendingTtsText = null
+                                    if (!queued.isNullOrBlank()) {
+                                        tts.speak(queued, TextToSpeech.QUEUE_FLUSH, null, "amar_tts_" + System.currentTimeMillis())
+                                    }
+                                }
+                            }
+                        }
+                    } else if (nativeTtsReady) {
+                        nativeTts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "amar_tts_" + System.currentTimeMillis())
+                    } else {
+                        pendingTtsText = clean
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun stopSpeaking() {
+            runOnUiThread {
+                pendingTtsText = null
+                try {
+                    nativeTts?.stop()
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun isBatteryOptimizationIgnored(): Boolean {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                pm.isIgnoringBatteryOptimizations(packageName)
+            } else {
+                true
+            }
+        }
+
+        @JavascriptInterface
+        fun requestIgnoreBatteryOptimization(): Boolean {
+            return try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                        data = Uri.parse("package:$packageName")
+                    }
+                    runOnUiThread {
+                        try {
+                            startActivity(intent)
+                        } catch (_: Exception) {
+                            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                        }
+                    }
+                    true
+                } else {
+                    true
+                }
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun openDefaultAssistantSettings(): Boolean {
+            return try {
+                runOnUiThread {
+                    try {
+                        startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
+                    } catch (_: Exception) {
+                        startActivity(Intent(Settings.ACTION_SETTINGS))
+                    }
+                }
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun canDrawOverlayBubble(): Boolean {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                Settings.canDrawOverlays(this@MainActivity)
+            } else {
+                true
+            }
+        }
+
+        @JavascriptInterface
+        fun openOverlaySettings(): Boolean {
+            return try {
+                runOnUiThread {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:$packageName")
+                        )
+                        startActivity(intent)
+                    } else {
+                        startActivity(Intent(Settings.ACTION_SETTINGS))
+                    }
+                }
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun startFloatingBubble(): Boolean {
+            return try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this@MainActivity)) {
+                    return false
+                }
+                val svcIntent = Intent(this@MainActivity, CompanionBubbleService::class.java).apply {
+                    action = CompanionBubbleService.ACTION_SHOW
+                }
+                startService(svcIntent)
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun stopFloatingBubble(): Boolean {
+            return try {
+                val svcIntent = Intent(this@MainActivity, CompanionBubbleService::class.java).apply {
+                    action = CompanionBubbleService.ACTION_HIDE
+                }
+                startService(svcIntent)
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun isFloatingBubbleRunning(): Boolean {
+            return CompanionBubbleService.isRunning
         }
     }
 
@@ -801,10 +1016,19 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
 
         requestNeededPermissions()
+        if (isAssistantLaunchIntent(intent)) {
+            pendingAssistantInvoke = true
+        }
         ContextCompat.registerReceiver(
             this,
             deviceEventReceiver,
             IntentFilter("com.amarcompanion.DEVICE_EVENT"),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        ContextCompat.registerReceiver(
+            this,
+            bgVoiceReceiver,
+            IntentFilter("com.amarcompanion.BG_VOICE_CHANGED"),
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
 
@@ -875,6 +1099,15 @@ class MainActivity : AppCompatActivity() {
                     } catch (_: Exception) {
                     }
                     return true
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    webPageReady = true
+                    if (pendingAssistantInvoke) {
+                        pendingAssistantInvoke = false
+                        view?.postDelayed({ dispatchAssistantInvoke() }, 450L)
+                    }
                 }
             }
 
@@ -978,9 +1211,21 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (isAssistantLaunchIntent(intent)) {
+            dispatchAssistantInvoke()
+        }
+    }
+
     override fun onDestroy() {
         try {
             unregisterReceiver(deviceEventReceiver)
+        } catch (_: Exception) {
+        }
+        try {
+            unregisterReceiver(bgVoiceReceiver)
         } catch (_: Exception) {
         }
         networkCallback?.let { cb ->
@@ -989,6 +1234,11 @@ class MainActivity : AppCompatActivity() {
                 cm.unregisterNetworkCallback(cb)
             } catch (_: Exception) {
             }
+        }
+        try {
+            nativeTts?.stop()
+            nativeTts?.shutdown()
+        } catch (_: Exception) {
         }
         super.onDestroy()
     }

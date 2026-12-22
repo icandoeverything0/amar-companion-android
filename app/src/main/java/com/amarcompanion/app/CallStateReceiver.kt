@@ -11,6 +11,11 @@ import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
 
 class CallStateReceiver : BroadcastReceiver() {
+    companion object {
+        @Volatile private var lastRingNumber: String = ""
+        @Volatile private var lastRingAtMs: Long = 0L
+    }
+
     private fun lookupCallerName(context: Context, number: String): String {
         if (number.isBlank()) return ""
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
@@ -32,7 +37,14 @@ class CallStateReceiver : BroadcastReceiver() {
         if (state != TelephonyManager.EXTRA_STATE_RINGING) return
 
         @Suppress("DEPRECATION")
-        val rawNumber = intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER) ?: ""
+        val rawNumber = (intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER) ?: "").trim()
+        val now = System.currentTimeMillis()
+        // Android 9+ may emit two RINGING broadcasts (one empty, one with number). Debounce cleanly.
+        if (rawNumber.isEmpty() && now - lastRingAtMs < 2500L) return
+        if (rawNumber.isNotEmpty() && rawNumber == lastRingNumber && now - lastRingAtMs < 4000L) return
+        lastRingNumber = rawNumber
+        lastRingAtMs = now
+
         val callerName = lookupCallerName(context, rawNumber)
 
         val broadcast = Intent("com.amarcompanion.DEVICE_EVENT").apply {

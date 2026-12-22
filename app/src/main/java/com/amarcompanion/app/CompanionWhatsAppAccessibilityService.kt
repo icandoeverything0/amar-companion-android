@@ -43,18 +43,19 @@ class CompanionWhatsAppAccessibilityService : AccessibilityService() {
         val root = rootInActiveWindow ?: return
         val sendNodes = root.findAccessibilityNodeInfosByViewId("$pkg:id/send")
         for (node in sendNodes) {
-            if (node.isClickable && node.isEnabled) {
+            if (clickNodeOrParent(node)) {
                 armedUntilMs = 0L
-                node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                 return
             }
         }
-        val byText = root.findAccessibilityNodeInfosByText("Send")
-        for (node in byText) {
-            if (node.isClickable && node.isEnabled) {
-                armedUntilMs = 0L
-                node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                return
+        val labels = listOf("Send", "পাঠান", "সেন্ড")
+        for (lbl in labels) {
+            val byText = root.findAccessibilityNodeInfosByText(lbl)
+            for (node in byText) {
+                if (clickNodeOrParent(node)) {
+                    armedUntilMs = 0L
+                    return
+                }
             }
         }
     }
@@ -148,6 +149,23 @@ class CompanionWhatsAppAccessibilityService : AccessibilityService() {
         return false
     }
 
+    private fun dispatchTapAtBounds(node: AccessibilityNodeInfo): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+        return try {
+            val rect = android.graphics.Rect()
+            node.getBoundsInScreen(rect)
+            if (rect.isEmpty || rect.width() <= 0 || rect.height() <= 0) return false
+            val path = Path().apply {
+                moveTo(rect.exactCenterX(), rect.exactCenterY())
+            }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, 60L)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            dispatchGesture(gesture, null, null)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     fun clickByText(rawTarget: String): Boolean {
         val target = rawTarget.trim()
         if (target.isEmpty()) return false
@@ -156,20 +174,26 @@ class CompanionWhatsAppAccessibilityService : AccessibilityService() {
         for (node in matches) {
             if (clickNodeOrParent(node)) return true
         }
+        for (node in matches) {
+            if (dispatchTapAtBounds(node)) return true
+        }
         val low = target.lowercase()
+        var fallbackNode: AccessibilityNodeInfo? = null
         fun walkDesc(node: AccessibilityNodeInfo?, depth: Int): Boolean {
             if (node == null || depth > 14) return false
             val desc = node.contentDescription?.toString()?.lowercase() ?: ""
             val txt = node.text?.toString()?.lowercase() ?: ""
-            if ((desc.contains(low) || txt.contains(low)) && clickNodeOrParent(node)) {
-                return true
+            if (desc.contains(low) || txt.contains(low)) {
+                if (clickNodeOrParent(node)) return true
+                if (fallbackNode == null) fallbackNode = node
             }
             for (i in 0 until node.childCount) {
                 if (walkDesc(node.getChild(i), depth + 1)) return true
             }
             return false
         }
-        return walkDesc(root, 0)
+        if (walkDesc(root, 0)) return true
+        return fallbackNode?.let { dispatchTapAtBounds(it) } ?: false
     }
 
     fun performSystemAction(action: String): Boolean {

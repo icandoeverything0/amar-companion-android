@@ -42,7 +42,18 @@ class CompanionBackgroundVoiceService : Service() {
         }
         acquireWakeLock()
         isRunning = true
+        broadcastState(true)
         return START_STICKY
+    }
+
+    private fun broadcastState(running: Boolean) {
+        try {
+            sendBroadcast(Intent("com.amarcompanion.BG_VOICE_CHANGED").apply {
+                setPackage(packageName)
+                putExtra("running", running)
+            })
+        } catch (_: Exception) {
+        }
     }
 
     private fun createChannel() {
@@ -63,6 +74,7 @@ class CompanionBackgroundVoiceService : Service() {
     private fun buildNotification(): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra("invoke_assistant", true)
         }
         val openPending = PendingIntent.getActivity(
             this,
@@ -80,10 +92,11 @@ class CompanionBackgroundVoiceService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Amar Companion listening")
-            .setContentText("Voice control is active in the background")
+            .setContentTitle("Amar Companion Ready")
+            .setContentText("Background mode ON — tap to talk anytime")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(openPending)
+            .addAction(android.R.drawable.ic_btn_speak_now, "Talk Now", openPending)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPending)
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
@@ -117,7 +130,7 @@ class CompanionBackgroundVoiceService : Service() {
                 "AmarCompanion::BackgroundVoiceWakeLock"
             ).apply {
                 setReferenceCounted(false)
-                acquire(60 * 60 * 1000L)
+                acquire(6 * 60 * 60 * 1000L)
             }
         } catch (_: Exception) {
         }
@@ -125,6 +138,7 @@ class CompanionBackgroundVoiceService : Service() {
 
     private fun stopSelfCleanly() {
         isRunning = false
+        broadcastState(false)
         try {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         } catch (_: Exception) {
@@ -141,6 +155,7 @@ class CompanionBackgroundVoiceService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        broadcastState(false)
         try {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         } catch (_: Exception) {
