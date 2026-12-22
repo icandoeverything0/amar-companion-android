@@ -395,15 +395,17 @@ class MainActivity : AppCompatActivity() {
                 ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED
             ) {
                 try {
-                    val smsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val smsManager: SmsManager? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                         getSystemService(SmsManager::class.java)
                     } else {
                         @Suppress("DEPRECATION")
                         SmsManager.getDefault()
                     }
-                    val parts = smsManager.divideMessage(msg)
-                    smsManager.sendMultipartTextMessage(cleanNumber, null, parts, null, null)
-                    return true
+                    if (smsManager != null) {
+                        val parts = smsManager.divideMessage(msg)
+                        smsManager.sendMultipartTextMessage(cleanNumber, null, parts, null, null)
+                        return true
+                    }
                 } catch (_: Exception) {
                 }
             }
@@ -908,7 +910,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 override fun onPermissionRequest(request: PermissionRequest?) {
-                    runOnUiThread { request?.grant(request.resources) }
+                    runOnUiThread { request?.let { it.grant(it.resources) } }
                 }
 
                 override fun onGeolocationPermissionsShowPrompt(
