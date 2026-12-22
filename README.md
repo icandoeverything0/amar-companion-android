@@ -1,6 +1,6 @@
 # মায়া — Android APK Project
 
-This Android Kotlin wrapper loads your live hosted web application (https://ais-dev-aqr652gdzpbbjgkmigblkp-708286566774.asia-southeast1.run.app) in a full-screen Chromium WebView with microphone, WebRTC audio, geolocation, and file-upload permissions enabled.
+This Android Kotlin wrapper loads your live hosted web application (https://ais-pre-aqr652gdzpbbjgkmigblkp-708286566774.asia-southeast1.run.app) in a full-screen Chromium WebView with microphone, WebRTC audio, geolocation, and file-upload permissions enabled.
 
 ## Option A: Build APK Locally
 1. Open this folder in **Android Studio** (or install JDK 17 + Android SDK).

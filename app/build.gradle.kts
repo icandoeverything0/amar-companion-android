@@ -13,7 +13,7 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0.0"
-        buildConfigField("String", "COMPANION_URL", "\"https://ais-dev-aqr652gdzpbbjgkmigblkp-708286566774.asia-southeast1.run.app\"")
+        buildConfigField("String", "COMPANION_URL", "\"https://ais-pre-aqr652gdzpbbjgkmigblkp-708286566774.asia-southeast1.run.app\"")
     }
 
     buildFeatures {
