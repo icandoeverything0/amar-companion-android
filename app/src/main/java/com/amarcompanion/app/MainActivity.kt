@@ -2,6 +2,7 @@ package com.amarcompanion.app
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.AlertDialog
 import android.app.Dialog
 import android.content.BroadcastReceiver
 import android.content.ComponentName
@@ -9,12 +10,14 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
 import android.os.Message
@@ -24,39 +27,175 @@ import android.provider.CalendarContract
 import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.provider.Settings
+import android.speech.tts.TextToSpeech
 import android.telecom.TelecomManager
 import android.telephony.SmsManager
-import android.speech.tts.TextToSpeech
-import java.util.Locale
+import android.text.InputType
+import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.updatePadding
+import java.util.Locale
 import org.json.JSONArray
 import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
 
+    private lateinit var rootContainer: FrameLayout
     private lateinit var webView: WebView
+    private lateinit var progressBar: ProgressBar
+    private lateinit var errorOverlay: LinearLayout
+    private lateinit var errorTitleText: TextView
+    private lateinit var errorDetailText: TextView
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingWebPermissionRequest: PermissionRequest? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var nativeTts: TextToSpeech? = null
     @Volatile private var nativeTtsReady: Boolean = false
     @Volatile private var pendingTtsText: String? = null
     @Volatile private var pendingAssistantInvoke: Boolean = false
     private var webPageReady: Boolean = false
+    private var currentFrameFailed: Boolean = false
+
+    private fun getActiveCompanionUrl(): String {
+        val saved = getSharedPreferences("amar_prefs", Context.MODE_PRIVATE)
+            .getString("custom_companion_url", "")?.trim() ?: ""
+        if (isValidHttpUrl(saved)) {
+            return saved
+        }
+        return BuildConfig.COMPANION_URL
+    }
+
+    private fun isValidHttpUrl(raw: String): Boolean {
+        return try {
+            val uri = Uri.parse(raw.trim())
+            val scheme = uri.scheme?.lowercase() ?: ""
+            (scheme == "https" || scheme == "http") && !uri.host.isNullOrBlank()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isAllowedInAppHost(rawHost: String): Boolean {
+        val host = rawHost.lowercase()
+        val appHost = (Uri.parse(getActiveCompanionUrl()).host ?: "").lowercase()
+        val buildHost = (Uri.parse(BuildConfig.COMPANION_URL).host ?: "").lowercase()
+        return host == appHost ||
+            host == buildHost ||
+            host == "firebaseapp.com" || host.endsWith(".firebaseapp.com") ||
+            host == "web.app" || host.endsWith(".web.app") ||
+            host == "run.app" || host.endsWith(".run.app") ||
+            host == "google.com" || host.endsWith(".google.com") ||
+            host == "googleapis.com" || host.endsWith(".googleapis.com") ||
+            host == "firebaseio.com" || host.endsWith(".firebaseio.com") ||
+            host == "googleusercontent.com" || host.endsWith(".googleusercontent.com") ||
+            host == "gstatic.com" || host.endsWith(".gstatic.com")
+    }
+
+    private fun showErrorOverlay(title: String, detail: String) {
+        runOnUiThread {
+            currentFrameFailed = true
+            if (::progressBar.isInitialized) progressBar.visibility = View.GONE
+            if (::errorTitleText.isInitialized) errorTitleText.text = title
+            if (::errorDetailText.isInitialized) errorDetailText.text = detail
+            if (::errorOverlay.isInitialized) errorOverlay.visibility = View.VISIBLE
+        }
+    }
+
+    private fun hideErrorOverlay() {
+        runOnUiThread {
+            currentFrameFailed = false
+            if (::errorOverlay.isInitialized) errorOverlay.visibility = View.GONE
+        }
+    }
+
+    private fun showChangeServerUrlDialog() {
+        runOnUiThread {
+            val input = EditText(this).apply {
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+                hint = "https://your-published-app.run.app"
+                setText(getActiveCompanionUrl())
+                setSingleLine(true)
+            }
+            val wrap = FrameLayout(this).apply {
+                val pad = (20 * resources.displayMetrics.density).toInt()
+                setPadding(pad, pad / 2, pad, 0)
+                addView(input)
+            }
+            AlertDialog.Builder(this)
+                .setTitle("অ্যাপ সার্ভার URL সেট করুন")
+                .setMessage("আপনার পাবলিশ করা লাইভ অ্যাপের https:// লিংক দিন (ডিফল্ট 404 হলে এটি ঠিক করবে):")
+                .setView(wrap)
+                .setPositiveButton("সেভ ও লোড") { _, _ ->
+                    val candidate = input.text.toString().trim().trimEnd('/')
+                    if (isValidHttpUrl(candidate)) {
+                        getSharedPreferences("amar_prefs", Context.MODE_PRIVATE)
+                            .edit()
+                            .putString("custom_companion_url", candidate)
+                            .apply()
+                        hideErrorOverlay()
+                        webView.loadUrl(candidate)
+                    } else {
+                        Toast.makeText(this, "সঠিক https:// URL দিন", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                .setNeutralButton("ডিফল্ট") { _, _ ->
+                    getSharedPreferences("amar_prefs", Context.MODE_PRIVATE)
+                        .edit()
+                        .remove("custom_companion_url")
+                        .apply()
+                    hideErrorOverlay()
+                    webView.loadUrl(BuildConfig.COMPANION_URL)
+                }
+                .setNegativeButton("বাতিল", null)
+                .show()
+        }
+    }
+
+    private val bgVoiceFocusReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != "com.amarcompanion.BG_VOICE_FOCUS") return
+            val paused = intent.getBooleanExtra("paused", false)
+            val reason = (intent.getStringExtra("reason") ?: "audio_focus")
+                .replace("\\", "")
+                .replace("'", "")
+            runOnUiThread {
+                if (::webView.isInitialized) {
+                    webView.evaluateJavascript(
+                        "window.dispatchEvent(new CustomEvent('amar-voice-focus', { detail: { paused: $paused, reason: '$reason' } }))",
+                        null
+                    )
+                }
+            }
+        }
+    }
 
     private val bgVoiceReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -428,6 +567,61 @@ class MainActivity : AppCompatActivity() {
         fun isFloatingBubbleRunning(): Boolean {
             return CompanionBubbleService.isRunning
         }
+
+        @JavascriptInterface
+        fun hasPhonePermissions(): Boolean {
+            val required = listOf(
+                Manifest.permission.READ_CONTACTS,
+                Manifest.permission.READ_PHONE_STATE,
+                Manifest.permission.CALL_PHONE,
+                Manifest.permission.SEND_SMS
+            )
+            return required.all {
+                ContextCompat.checkSelfPermission(this@MainActivity, it) == PackageManager.PERMISSION_GRANTED
+            }
+        }
+
+        @JavascriptInterface
+        fun requestPhonePermissions(): Boolean {
+            runOnUiThread { requestExtendedPhonePermissions() }
+            return true
+        }
+
+        @JavascriptInterface
+        fun openAppDetailsSettings(): Boolean {
+            return try {
+                runOnUiThread {
+                    val intent = Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:$packageName")
+                    )
+                    startActivity(intent)
+                }
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun getServerUrl(): String {
+            return getActiveCompanionUrl()
+        }
+
+        @JavascriptInterface
+        fun setServerUrl(rawUrl: String): Boolean {
+            val clean = rawUrl.trim().trimEnd('/')
+            if (!isValidHttpUrl(clean)) return false
+            getSharedPreferences("amar_prefs", Context.MODE_PRIVATE)
+                .edit()
+                .putString("custom_companion_url", clean)
+                .apply()
+            runOnUiThread {
+                hideErrorOverlay()
+                webView.loadUrl(clean)
+            }
+            return true
+        }
     }
 
     inner class ContactsBridge {
@@ -758,22 +952,142 @@ class MainActivity : AppCompatActivity() {
             return digits
         }
 
-        private fun resolveKnownPackage(appQuery: String): String? {
-            val lower = appQuery.lowercase()
+        private fun normText(raw: String): String {
+            return raw.lowercase()
+                .replace("য়", "য়")
+                .replace("ড়", "ড়")
+                .replace("ঢ়", "ঢ়")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+        }
+
+        private fun cleanAppQuery(raw: String): String {
+            return normText(raw)
+                .replace(Regex("^(?:app|অ্যাপ|open|launch|start)[:\\-\\s]+"), "")
+                .replace(Regex("(?:\\bopen\\b|\\blaunch\\b|\\bstart\\b|\\bapp\\b|\\bplease\\b|\\bkholo\\b|\\bkhulo\\b|\\bkoro\\b|\\bdao\\b|\\bjao\\b|খোলো|খুলে দাও|খুলে|চালু করো|চালু|চালাও|অ্যাপটি|অ্যাপটা|অ্যাপ|ওপেন করো|ওপেন|যাও)"), " ")
+                .replace(Regex("[^a-z0-9\\u0980-\\u09ff\\s]"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+        }
+
+        private fun isWhatsAppBusinessQuery(raw: String): Boolean {
+            val n = normText(raw)
+            if (n.contains("whatsapp business") || n.contains("business whatsapp") || n.contains("wa business") || n.contains("wbusiness")) return true
+            if (Regex("\\bw4b\\b").containsMatchIn(n)) return true
+            if ((n.contains("whatsapp") || n.contains("হোয়াটসঅ্যাপ")) && (n.contains("business") || n.contains("বিজনেস"))) return true
+            if (n.contains("হোয়াটসঅ্যাপ বিজনেস") || n.contains("বিজনেস হোয়াটসঅ্যাপ")) return true
+            return false
+        }
+
+        private fun resolveKnownPackageCandidates(appQuery: String): List<String> {
+            val lower = normText(appQuery)
             return when {
-                lower.contains("whatsapp") || lower.contains("হোয়াটসঅ্যাপ") -> "com.whatsapp"
-                lower.contains("youtube") || lower.contains("ইউটিউব") -> "com.google.android.youtube"
-                lower.contains("facebook") || lower.contains("ফেসবুক") -> "com.facebook.katana"
-                lower.contains("messenger") || lower.contains("মেসেঞ্জার") -> "com.facebook.orca"
-                lower.contains("instagram") || lower.contains("ইনস্টাগ্রাম") -> "com.instagram.android"
-                lower.contains("map") || lower.contains("ম্যাপ") -> "com.google.android.apps.maps"
-                lower.contains("gmail") || lower.contains("mail") || lower.contains("জিমেইল") -> "com.google.android.gm"
-                lower.contains("spotify") || lower.contains("স্পটিফাই") -> "com.spotify.music"
-                lower.contains("telegram") || lower.contains("টেলিগ্রাম") -> "org.telegram.messenger"
-                lower.contains("play store") || lower.contains("প্লে স্টোর") -> "com.android.vending"
-                lower.contains("chrome") || lower.contains("ক্রোম") -> "com.android.chrome"
-                lower.contains("gallery") || lower.contains("গ্যালারি") || lower.contains("photos") -> "com.google.android.apps.photos"
-                else -> null
+                // Specific variants MUST come before generic names
+                isWhatsAppBusinessQuery(lower) -> listOf("com.whatsapp.w4b")
+                lower.contains("whatsapp") || lower.contains("হোয়াটসঅ্যাপ") || lower.contains("হোয়াটসঅ্যাপ") -> listOf("com.whatsapp", "com.whatsapp.w4b")
+                (lower.contains("facebook") || lower.contains("ফেসবুক") || lower.contains("fb")) && (lower.contains("lite") || lower.contains("লাইট")) -> listOf("com.facebook.lite")
+                lower.contains("messenger") || lower.contains("মেসেঞ্জার") -> listOf("com.facebook.orca", "com.facebook.mlite")
+                lower.contains("facebook") || lower.contains("ফেসবুক") -> listOf("com.facebook.katana", "com.facebook.lite")
+                lower.contains("youtube music") || lower.contains("ইউটিউব মিউজিক") -> listOf("com.google.android.apps.youtube.music")
+                lower.contains("youtube") || lower.contains("ইউটিউব") -> listOf("com.google.android.youtube")
+                lower.contains("instagram") || lower.contains("ইনস্টাগ্রাম") -> listOf("com.instagram.android", "com.instagram.lite")
+                lower.contains("tiktok") || lower.contains("টিকটক") -> listOf("com.zhiliaoapp.musically", "com.ss.android.ugc.trill", "com.zhiliaoapp.musically.go")
+                lower.contains("imo") || lower.contains("ইমো") -> listOf("com.imo.android.imoim", "com.imo.android.imoimbeta", "com.imo.android.imoimlite")
+                lower.contains("bkash") || lower.contains("বিকাশ") -> listOf("com.bKash.customerapp")
+                lower.contains("nagad") || lower.contains("নগদ") -> listOf("com.konasl.nagad")
+                lower.contains("rocket") || lower.contains("রকেট") -> listOf("com.dbbl.mbs.apps.main")
+                lower.contains("upay") || lower.contains("উপায়") -> listOf("bd.com.upay.customer")
+                lower.contains("daraz") || lower.contains("দারাজ") -> listOf("com.daraz.android")
+                lower.contains("pathao") || lower.contains("পাঠাও") -> listOf("com.pathao.user")
+                lower.contains("uber") || lower.contains("উবার") -> listOf("com.ubercab")
+                lower.contains("foodpanda") || lower.contains("ফুডপান্ডা") -> listOf("com.global.foodpanda.android")
+                lower.contains("telegram") || lower.contains("টেলিগ্রাম") -> listOf("org.telegram.messenger", "org.telegram.plus")
+                lower.contains("map") || lower.contains("ম্যাপ") -> listOf("com.google.android.apps.maps")
+                lower.contains("gmail") || lower.contains("জিমেইল") -> listOf("com.google.android.gm")
+                lower.contains("spotify") || lower.contains("স্পটিফাই") -> listOf("com.spotify.music", "com.spotify.lite")
+                lower.contains("play store") || lower.contains("প্লে স্টোর") -> listOf("com.android.vending")
+                lower.contains("chrome") || lower.contains("ক্রোম") -> listOf("com.android.chrome")
+                lower.contains("gallery") || lower.contains("গ্যালারি") || lower.contains("photos") -> listOf("com.google.android.apps.photos", "com.sec.android.gallery3d", "com.miui.gallery")
+                lower.contains("file") || lower.contains("ফাইল") -> listOf("com.google.android.apps.nbu.files", "com.sec.android.app.myfiles", "com.mi.android.globalFileexplorer")
+                lower.contains("twitter") || Regex("\\bx\\b").containsMatchIn(lower) -> listOf("com.twitter.android")
+                lower.contains("snapchat") || lower.contains("স্ন্যাপচ্যাট") -> listOf("com.snapchat.android")
+                lower.contains("linkedin") -> listOf("com.linkedin.android")
+                lower.contains("zoom") || lower.contains("জুম") -> listOf("us.zoom.videomeetings")
+                lower.contains("google meet") || lower.contains("গুগল মিট") -> listOf("com.google.android.apps.tachyon")
+                lower.contains("drive") || lower.contains("ড্রাইভ") -> listOf("com.google.android.apps.docs")
+                lower.contains("capcut") || lower.contains("ক্যাপকাট") -> listOf("com.lemon.lvoverseas")
+                lower.contains("canva") || lower.contains("ক্যানভা") -> listOf("com.canva.editor")
+                lower.contains("chatgpt") -> listOf("com.openai.chatgpt")
+                lower.contains("message") || lower.contains("sms app") -> listOf("com.google.android.apps.messaging")
+                else -> emptyList()
+            }
+        }
+
+        private fun findInstalledLaunchIntent(appQuery: String): Pair<String, Intent>? {
+            val pm = packageManager
+            // 1. Check known package candidates first
+            val candidates = resolveKnownPackageCandidates(appQuery)
+            for (pkg in candidates) {
+                val launch = try { pm.getLaunchIntentForPackage(pkg) } catch (_: Exception) { null }
+                if (launch != null) {
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    return Pair(pkg, launch)
+                }
+            }
+
+            // 2. Dynamic label match across ALL installed launcher apps (Android 11+ enabled via <queries> MAIN/LAUNCHER)
+            val cleaned = cleanAppQuery(appQuery)
+            if (cleaned.length < 2) return null
+            val queryTokens = cleaned.split(" ").filter { it.length >= 2 }
+
+            return try {
+                val mainIntent = Intent(Intent.ACTION_MAIN).apply {
+                    addCategory(Intent.CATEGORY_LAUNCHER)
+                }
+                val resolveInfos = pm.queryIntentActivities(mainIntent, 0)
+                var bestScore = 0
+                var bestPkg = ""
+                var bestClass = ""
+                for (info in resolveInfos) {
+                    val ai = info.activityInfo ?: continue
+                    val pkg = ai.packageName ?: continue
+                    if (pkg == packageName) continue
+                    val label = normText(info.loadLabel(pm)?.toString() ?: "")
+                    if (label.isEmpty()) continue
+                    val score = when {
+                        label == cleaned -> 100
+                        label.startsWith(cleaned) -> 85
+                        label.contains(cleaned) -> 70
+                        queryTokens.size >= 2 && queryTokens.all { label.contains(it) } -> 65
+                        cleaned.length >= 4 && label.length >= 4 && cleaned.contains(label) -> 45
+                        else -> 0
+                    }
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestPkg = pkg
+                        bestClass = ai.name
+                    }
+                }
+                if (bestScore >= 45 && bestPkg.isNotEmpty() && bestClass.isNotEmpty()) {
+                    val launch = pm.getLaunchIntentForPackage(bestPkg) ?: Intent(Intent.ACTION_MAIN).apply {
+                        addCategory(Intent.CATEGORY_LAUNCHER)
+                        setClassName(bestPkg, bestClass)
+                    }
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    Pair(bestPkg, launch)
+                } else {
+                    null
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        private fun isPackageInstalled(pkg: String): Boolean {
+            return try {
+                packageManager.getLaunchIntentForPackage(pkg) != null
+            } catch (_: Exception) {
+                false
             }
         }
 
@@ -784,40 +1098,96 @@ class MainActivity : AppCompatActivity() {
             payloadText: String,
             scheduledTime: String
         ): String {
+            var syncStatus = "ইনস্টল করা অ্যাপে অটোমেটিক চালানো হয়েছে: $title"
+            // Pre-check open_app synchronously so JS receives honest status if app is missing
+            if (actionType == "open_app") {
+                val preQuery = payloadText.ifEmpty { title }.trim()
+                val preLower = normText(preQuery)
+                val isBuiltInSettingOrApp = listOf(
+                    "wifi", "wi-fi", "ওয়াইফাই", "bluetooth", "ব্লুটুথ", "hotspot", "হটস্পট",
+                    "mobile data", "নেটওয়ার্ক", "display", "brightness", "ডিসপ্লে", "sound",
+                    "volume", "সাউন্ড", "battery", "ব্যাটারি", "location", "gps", "জিপিএস",
+                    "setting", "সেটিং", "camera", "ক্যামেরা", "dialer", "ডায়ালার", "phone app",
+                    "contact", "কন্টাক্ট", "clock", "ঘড়ি", "calculator", "ক্যালকুলেটর",
+                    "calendar", "ক্যালেন্ডার", "youtube", "ইউটিউব", "map", "ম্যাপ", "ফাইল"
+                ).any { preLower.contains(it) } || Regex("\\bfile(s|\\s+manager)?\\b").containsMatchIn(preLower)
+                if (!isBuiltInSettingOrApp) {
+                    val foundPre = findInstalledLaunchIntent(preQuery)
+                    if (foundPre == null) {
+                        val knownPkg = resolveKnownPackageCandidates(preQuery).firstOrNull()
+                        syncStatus = if (knownPkg != null) {
+                            "ফোনে '$preQuery' অ্যাপটি ইনস্টল পাওয়া যায়নি — Play Store খোলা হচ্ছে।"
+                        } else {
+                            "ফোনে '$preQuery' নামের কোনো ইনস্টল করা অ্যাপ পাওয়া যায়নি।"
+                        }
+                    } else {
+                        val foundPkg = foundPre.first
+                        syncStatus = "অ্যাপ খোলা হয়েছে: $preQuery ($foundPkg)"
+                    }
+                }
+            }
+
             runOnUiThread {
                 try {
                     when (actionType) {
                         "whatsapp" -> {
+                            val combinedMeta = "$title $payloadText"
+                            val preferBusiness = isWhatsAppBusinessQuery(combinedMeta)
+                            val targetPkgs = if (preferBusiness) {
+                                listOf("com.whatsapp.w4b", "com.whatsapp")
+                            } else {
+                                listOf("com.whatsapp", "com.whatsapp.w4b")
+                            }
+                            val installedPkg = targetPkgs.firstOrNull { isPackageInstalled(it) }
+
                             val rawDigits = normalizeBdDigits(scheduledTime)
-                                .ifEmpty { normalizeBdDigits("$title $payloadText") }
+                                .ifEmpty { normalizeBdDigits(combinedMeta) }
                             val digits = rawDigits.ifEmpty {
                                 normalizeBdDigits(ContactsBridge().findPhoneByName(scheduledTime.ifEmpty { title }))
                             }
-                            val msg = payloadText.ifEmpty { title }.trim()
-                            CompanionWhatsAppAccessibilityService.armAutoSend()
-                            if (digits.isNotEmpty()) {
-                                val waUri = Uri.parse("https://wa.me/$digits?text=" + Uri.encode(msg))
-                                val intent = Intent(Intent.ACTION_VIEW, waUri).apply {
-                                    setPackage("com.whatsapp")
-                                }
-                                try {
-                                    startActivity(intent)
-                                } catch (_: Exception) {
-                                    startActivity(Intent(Intent.ACTION_VIEW, waUri))
+                            val cleanedMsg = payloadText.ifEmpty { title }.trim()
+                            val isJustOpeningApp = digits.isEmpty() && Regex("^(?:open\\s+|খোলো\\s*)?(?:whatsapp(?:\\s+business)?|wa\\s*business|w4b|হো(?:য়|য়)াটসঅ্যাপ(?:\\s+বিজনেস)?)(?:\\s+(?:খোলো|চালু\\s*করো|open|kholo|khulo|app|অ্যাপ))?$", RegexOption.IGNORE_CASE).matches(normText(cleanedMsg))
+
+                            if (isJustOpeningApp) {
+                                val openPkg = if (preferBusiness) "com.whatsapp.w4b" else (installedPkg ?: "com.whatsapp")
+                                val launch = try { packageManager.getLaunchIntentForPackage(openPkg) } catch (_: Exception) { null }
+                                if (launch != null) {
+                                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    startActivity(launch)
+                                } else {
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        if (preferBusiness) "ফোনে WhatsApp Business ইনস্টল নেই" else "ফোনে WhatsApp ইনস্টল নেই",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=$openPkg")))
                                 }
                             } else {
-                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "text/plain"
-                                    putExtra(Intent.EXTRA_TEXT, msg)
-                                    setPackage("com.whatsapp")
-                                }
-                                try {
-                                    startActivity(sendIntent)
-                                } catch (_: Exception) {
-                                    startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                                CompanionWhatsAppAccessibilityService.armAutoSend()
+                                if (digits.isNotEmpty()) {
+                                    val waUri = Uri.parse("https://wa.me/$digits?text=" + Uri.encode(cleanedMsg))
+                                    val intent = Intent(Intent.ACTION_VIEW, waUri).apply {
+                                        if (installedPkg != null) setPackage(installedPkg)
+                                    }
+                                    try {
+                                        startActivity(intent)
+                                    } catch (_: Exception) {
+                                        startActivity(Intent(Intent.ACTION_VIEW, waUri))
+                                    }
+                                } else {
+                                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
                                         type = "text/plain"
-                                        putExtra(Intent.EXTRA_TEXT, msg)
-                                    }, "WhatsApp"))
+                                        putExtra(Intent.EXTRA_TEXT, cleanedMsg)
+                                        if (installedPkg != null) setPackage(installedPkg)
+                                    }
+                                    try {
+                                        startActivity(sendIntent)
+                                    } catch (_: Exception) {
+                                        startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                                            type = "text/plain"
+                                            putExtra(Intent.EXTRA_TEXT, cleanedMsg)
+                                        }, if (preferBusiness) "WhatsApp Business" else "WhatsApp"))
+                                    }
                                 }
                             }
                         }
@@ -872,8 +1242,8 @@ class MainActivity : AppCompatActivity() {
                         }
                         "open_app" -> {
                             val query = payloadText.ifEmpty { title }.trim()
-                            val lower = query.lowercase()
-                            if (lower.contains("wifi") || lower.contains("wi-fi") || lower.contains("ওয়াইফাই") || lower.contains("ওয়াইফাই")) {
+                            val lower = normText(query)
+                            if (lower.contains("wifi") || lower.contains("wi-fi") || lower.contains("ওয়াইফাই")) {
                                 startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
                             } else if (lower.contains("bluetooth") || lower.contains("ব্লুটুথ")) {
                                 startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
@@ -895,31 +1265,57 @@ class MainActivity : AppCompatActivity() {
                                 startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:")))
                             } else if (lower.contains("contact") || lower.contains("কন্টাক্ট")) {
                                 startActivity(Intent(Intent.ACTION_VIEW, ContactsContract.Contacts.CONTENT_URI))
-                            } else if (lower.contains("clock") || lower.contains("ঘড়ি") || lower.contains("ঘড়ি")) {
+                            } else if (lower.contains("clock") || lower.contains("ঘড়ি")) {
                                 startActivity(Intent(AlarmClock.ACTION_SHOW_ALARMS))
                             } else if (lower.contains("calculator") || lower.contains("ক্যালকুলেটর")) {
                                 startActivity(Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_CALCULATOR))
                             } else if (lower.contains("calendar") || lower.contains("ক্যালেন্ডার")) {
                                 startActivity(Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_CALENDAR))
                             } else if (lower.contains("youtube") || lower.contains("ইউটিউব")) {
-                                val cleanQ = query.replace(Regex("youtube|ইউটিউব|খোলো|চালাও|দেখাও|:", RegexOption.IGNORE_CASE), " ").trim()
-                                val ytUrl = if (cleanQ.length >= 2) {
-                                    "https://m.youtube.com/results?search_query=" + Uri.encode(cleanQ)
+                                val cleanQ = query.replace(Regex("youtube|music|ইউটিউব|মিউজিক|খোলো|চালু করো|চালাও|দেখাও|open|play|:", RegexOption.IGNORE_CASE), " ").trim()
+                                if (cleanQ.length >= 2) {
+                                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://m.youtube.com/results?search_query=" + Uri.encode(cleanQ))))
                                 } else {
-                                    "https://m.youtube.com/"
+                                    val ytLaunch = findInstalledLaunchIntent(query)?.second
+                                    if (ytLaunch != null) startActivity(ytLaunch)
+                                    else startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://m.youtube.com/")))
                                 }
-                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(ytUrl)))
                             } else if (lower.contains("map") || lower.contains("ম্যাপ")) {
-                                val cleanQ = query.replace(Regex("google|maps?|ম্যাপ|দেখাও|খোলো|:", RegexOption.IGNORE_CASE), " ").trim()
-                                val geoUri = if (cleanQ.length >= 2) Uri.parse("geo:0,0?q=" + Uri.encode(cleanQ)) else Uri.parse("https://maps.google.com/")
-                                startActivity(Intent(Intent.ACTION_VIEW, geoUri))
-                            } else {
-                                val pkg = resolveKnownPackage(query)
-                                val launch = if (pkg != null) packageManager.getLaunchIntentForPackage(pkg) else null
-                                if (launch != null) {
-                                    startActivity(launch)
+                                val cleanQ = query.replace(Regex("google|maps?|ম্যাপ|দেখাও|খোলো|open|:", RegexOption.IGNORE_CASE), " ").trim()
+                                if (cleanQ.length >= 2) {
+                                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=" + Uri.encode(cleanQ))))
                                 } else {
-                                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(query))))
+                                    val mapsLaunch = findInstalledLaunchIntent("maps")?.second
+                                    if (mapsLaunch != null) startActivity(mapsLaunch)
+                                    else startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://maps.google.com/")))
+                                }
+                            } else if (lower.contains("gallery") || lower.contains("গ্যালারি") || lower.contains("photos")) {
+                                val galLaunch = findInstalledLaunchIntent(query)?.second
+                                if (galLaunch != null) {
+                                    startActivity(galLaunch)
+                                } else {
+                                    startActivity(Intent(Intent.ACTION_VIEW).apply { type = "image/*" })
+                                }
+                            } else if (lower.contains("ফাইল") || Regex("\\bfile(s|\\s+manager)?\\b").containsMatchIn(lower)) {
+                                val fileLaunch = findInstalledLaunchIntent(query)?.second
+                                if (fileLaunch != null) {
+                                    startActivity(fileLaunch)
+                                } else {
+                                    startActivity(Intent(Intent.ACTION_VIEW).apply { type = "resource/folder" })
+                                }
+                            } else {
+                                val found = findInstalledLaunchIntent(query)
+                                if (found != null) {
+                                    startActivity(found.second)
+                                } else {
+                                    val knownPkg = resolveKnownPackageCandidates(query).firstOrNull()
+                                    if (knownPkg != null) {
+                                        Toast.makeText(this@MainActivity, "ফোনে '$query' অ্যাপটি ইনস্টল পাওয়া যায়নি", Toast.LENGTH_SHORT).show()
+                                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=$knownPkg")))
+                                    } else {
+                                        Toast.makeText(this@MainActivity, "ফোনে '$query' অ্যাপটি পাওয়া যায়নি", Toast.LENGTH_SHORT).show()
+                                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("market://search?q=" + Uri.encode(cleanAppQuery(query).ifEmpty { query }))))
+                                    }
                                 }
                             }
                         }
@@ -992,16 +1388,34 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 } catch (_: Exception) {
-                    Toast.makeText(this@MainActivity, "Action queued: $title", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@MainActivity, "Action failed: $title", Toast.LENGTH_SHORT).show()
                 }
             }
-            return "ইনস্টল করা অ্যাপে অটোমেটিক চালানো হয়েছে: $title"
+            return syncStatus
         }
     }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { }
+    ) { results ->
+        val pending = pendingWebPermissionRequest
+        if (pending != null) {
+            pendingWebPermissionRequest = null
+            val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
+                ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            runOnUiThread {
+                try {
+                    if (micGranted) {
+                        pending.grant(pending.resources)
+                    } else {
+                        val nonAudio = pending.resources.filter { it != PermissionRequest.RESOURCE_AUDIO_CAPTURE }.toTypedArray()
+                        if (nonAudio.isNotEmpty()) pending.grant(nonAudio) else pending.deny()
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -1031,6 +1445,12 @@ class MainActivity : AppCompatActivity() {
             IntentFilter("com.amarcompanion.BG_VOICE_CHANGED"),
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
+        ContextCompat.registerReceiver(
+            this,
+            bgVoiceFocusReceiver,
+            IntentFilter("com.amarcompanion.BG_VOICE_FOCUS"),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
 
         webView = WebView(this).apply {
             settings.javaScriptEnabled = true
@@ -1042,7 +1462,9 @@ class MainActivity : AppCompatActivity() {
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             settings.setSupportMultipleWindows(true)
             settings.javaScriptCanOpenWindowsAutomatically = true
-            // Remove WebView "; wv" token so Google Sign-In OAuth succeeds smoothly
+            settings.loadWithOverviewMode = true
+            settings.useWideViewPort = true
+            // Remove WebView "; wv" token so Google Sign-In OAuth succeeds smoothly where permitted
             settings.userAgentString = settings.userAgentString.replace("; wv)", ")").replace(" wv", "")
 
             CookieManager.getInstance().setAcceptCookie(true)
@@ -1055,6 +1477,12 @@ class MainActivity : AppCompatActivity() {
             addJavascriptInterface(ContactsBridge(), "AndroidContactsBridge")
 
             webViewClient = object : WebViewClient() {
+                override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                    super.onPageStarted(view, url, favicon)
+                    currentFrameFailed = false
+                    if (::progressBar.isInitialized) progressBar.visibility = View.VISIBLE
+                }
+
                 override fun shouldOverrideUrlLoading(
                     view: WebView?,
                     request: WebResourceRequest?
@@ -1071,8 +1499,19 @@ class MainActivity : AppCompatActivity() {
                     }
                     if (scheme == "intent") {
                         try {
-                            val intent = Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)
-                            startActivity(intent)
+                            val parsedIntent = Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME).apply {
+                                addCategory(Intent.CATEGORY_BROWSABLE)
+                                component = null
+                                selector = null
+                            }
+                            try {
+                                startActivity(parsedIntent)
+                            } catch (_: Exception) {
+                                val fallbackUrl = parsedIntent.getStringExtra("browser_fallback_url")
+                                if (!fallbackUrl.isNullOrBlank()) {
+                                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(fallbackUrl)))
+                                }
+                            }
                         } catch (_: Exception) {
                         }
                         return true
@@ -1084,14 +1523,7 @@ class MainActivity : AppCompatActivity() {
                         }
                         return true
                     }
-                    val appHost = Uri.parse(BuildConfig.COMPANION_URL).host ?: ""
-                    if (
-                        host == appHost ||
-                        host.endsWith("firebaseapp.com") ||
-                        host.endsWith("google.com") ||
-                        host.endsWith("googleusercontent.com") ||
-                        host.endsWith("gstatic.com")
-                    ) {
+                    if (isAllowedInAppHost(host)) {
                         return false
                     }
                     try {
@@ -1101,8 +1533,77 @@ class MainActivity : AppCompatActivity() {
                     return true
                 }
 
+                override fun onReceivedError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    error: WebResourceError?
+                ) {
+                    super.onReceivedError(view, request, error)
+                    if (request?.isForMainFrame == true) {
+                        val failedUrl = request.url?.toString() ?: getActiveCompanionUrl()
+                        val errDesc = error?.description?.toString() ?: "Connection failed"
+                        showErrorOverlay(
+                            "অ্যাপ লোড করা যায়নি",
+                            "ইন্টারনেট বা সার্ভার সংযোগে সমস্যা হয়েছে ($errDesc)।\nURL: $failedUrl"
+                        )
+                    }
+                }
+
+                override fun onReceivedHttpError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    errorResponse: WebResourceResponse?
+                ) {
+                    super.onReceivedHttpError(view, request, errorResponse)
+                    val code = errorResponse?.statusCode ?: 0
+                    if (request?.isForMainFrame == true && code >= 400) {
+                        val failedUrl = request.url?.toString() ?: getActiveCompanionUrl()
+                        val detail = if (code == 404) {
+                            "এই URL-এ এখনো অ্যাপ পাবলিশ করা হয়নি (HTTP 404)।\n\nসমাধান: আগে AI Studio থেকে অ্যাপটি Publish করুন, অথবা নিচে 'URL পরিবর্তন করুন' চেপে চালু থাকা https:// লিংক দিন।\n\nURL: $failedUrl"
+                        } else {
+                            "সার্ভার থেকে ত্রুটি পাওয়া গেছে (HTTP $code)।\nURL: $failedUrl"
+                        }
+                        showErrorOverlay("সার্ভার এরর (HTTP $code)", detail)
+                    }
+                }
+
+                override fun onReceivedSslError(
+                    view: WebView?,
+                    handler: SslErrorHandler?,
+                    error: SslError?
+                ) {
+                    handler?.cancel()
+                    showErrorOverlay(
+                        "নিরাপদ সংযোগ ব্যর্থ (SSL Error)",
+                        "সার্ভারের নিরাপত্তা সার্টিফিকেট যাচাই করা যায়নি। ফোনের তারিখ/সময় ঠিক আছে কিনা দেখুন অথবা সঠিক https:// URL ব্যবহার করুন।"
+                    )
+                }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: RenderProcessGoneDetail?
+                ): Boolean {
+                    showErrorOverlay(
+                        "অ্যাপ ভিউ রিস্টার্ট প্রয়োজন",
+                        "মেমোরির কারণে ওয়েব ভিউ বন্ধ হয়ে গিয়েছিল। আবার চেষ্টা করুন বাটনে চাপ দিন।"
+                    )
+                    return true
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
+                    if (::progressBar.isInitialized) progressBar.visibility = View.GONE
+                    val pageTitle = (view?.title ?: "").trim()
+                    if (pageTitle.equals("Cookie check", ignoreCase = true)) {
+                        showErrorOverlay(
+                            "ডেভ প্রিভিউ কুকি ব্লক হয়েছে",
+                            "এই APK টি প্রাইভেট ডেভ প্রিভিউ URL (ais-dev) লোড করার চেষ্টা করছে, যেখানে AI Studio লগইন ছাড়া প্রবেশ করা যায় না।\n\nসমাধান: অ্যাপটি পাবলিকভাবে Publish করুন এবং নিচে 'URL পরিবর্তন করুন' চেপে লাইভ https:// URL দিন।\n\nURL: ${url ?: getActiveCompanionUrl()}"
+                        )
+                        return
+                    }
+                    if (!currentFrameFailed) {
+                        hideErrorOverlay()
+                    }
                     webPageReady = true
                     if (pendingAssistantInvoke) {
                         pendingAssistantInvoke = false
@@ -1112,6 +1613,14 @@ class MainActivity : AppCompatActivity() {
             }
 
             webChromeClient = object : WebChromeClient() {
+                override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                    super.onProgressChanged(view, newProgress)
+                    if (::progressBar.isInitialized) {
+                        progressBar.progress = newProgress
+                        progressBar.visibility = if (newProgress in 1..99) View.VISIBLE else View.GONE
+                    }
+                }
+
                 override fun onCreateWindow(
                     view: WebView?,
                     isDialog: Boolean,
@@ -1122,12 +1631,26 @@ class MainActivity : AppCompatActivity() {
                     val popupWebView = WebView(this@MainActivity).apply {
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
+                        settings.javaScriptCanOpenWindowsAutomatically = true
                         settings.userAgentString = settings.userAgentString.replace("; wv)", ")").replace(" wv", "")
                         CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-                        webViewClient = object : WebViewClient() {}
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(
+                                v: WebView?,
+                                req: WebResourceRequest?
+                            ): Boolean {
+                                val u = req?.url ?: return false
+                                val s = u.scheme?.lowercase() ?: ""
+                                if (s == "http" || s == "https") return false
+                                return true
+                            }
+                        }
                         webChromeClient = object : WebChromeClient() {
                             override fun onCloseWindow(window: WebView?) {
-                                popupDialog.dismiss()
+                                try {
+                                    if (popupDialog.isShowing) popupDialog.dismiss()
+                                } catch (_: Exception) {
+                                }
                             }
                         }
                     }
@@ -1143,7 +1666,23 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 override fun onPermissionRequest(request: PermissionRequest?) {
-                    runOnUiThread { request?.let { it.grant(it.resources) } }
+                    val req = request ?: return
+                    runOnUiThread {
+                        val wantsAudio = req.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+                        val hasMic = ContextCompat.checkSelfPermission(
+                            this@MainActivity,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (wantsAudio && !hasMic) {
+                            pendingWebPermissionRequest = req
+                            permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                        } else {
+                            try {
+                                req.grant(req.resources)
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
                 }
 
                 override fun onGeolocationPermissionsShowPrompt(
@@ -1161,37 +1700,136 @@ class MainActivity : AppCompatActivity() {
                     this@MainActivity.filePathCallback?.onReceiveValue(null)
                     this@MainActivity.filePathCallback = filePathCallback
                     val intent = fileChooserParams?.createIntent() ?: return false
-                    fileChooserLauncher.launch(intent)
-                    return true
+                    return try {
+                        fileChooserLauncher.launch(intent)
+                        true
+                    } catch (_: Exception) {
+                        this@MainActivity.filePathCallback = null
+                        false
+                    }
                 }
             }
         }
 
-        setContentView(webView)
-        webView.loadUrl(BuildConfig.COMPANION_URL)
+        val dp = resources.displayMetrics.density
+        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            visibility = View.GONE
+        }
 
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                runOnUiThread {
-                    webView.settings.cacheMode = WebSettings.LOAD_DEFAULT
-                    webView.evaluateJavascript("window.dispatchEvent(new Event('online'))", null)
-                }
+        errorTitleText = TextView(this).apply {
+            textSize = 18f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            text = "অ্যাপ লোড করা যায়নি"
+        }
+        errorDetailText = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.parseColor("#D4D4D8"))
+            gravity = Gravity.CENTER
+            val padTop = (10 * dp).toInt()
+            setPadding(0, padTop, 0, (20 * dp).toInt())
+        }
+
+        val retryBtn = Button(this).apply {
+            text = "আবার চেষ্টা করুন (Retry)"
+            setBackgroundColor(Color.parseColor("#B86B35"))
+            setTextColor(Color.WHITE)
+            setOnClickListener {
+                hideErrorOverlay()
+                webView.loadUrl(getActiveCompanionUrl())
             }
-
-            override fun onLost(network: Network) {
-                runOnUiThread {
-                    webView.settings.cacheMode = WebSettings.LOAD_CACHE_ELSE_NETWORK
-                    webView.evaluateJavascript("window.dispatchEvent(new Event('offline'))", null)
+        }
+        val changeUrlBtn = Button(this).apply {
+            text = "URL পরিবর্তন করুন"
+            setOnClickListener { showChangeServerUrlDialog() }
+        }
+        val clearCacheBtn = Button(this).apply {
+            text = "ক্যাশ ক্লিয়ার ও রিলোড"
+            setOnClickListener {
+                webView.clearCache(true)
+                hideErrorOverlay()
+                webView.loadUrl(getActiveCompanionUrl())
+            }
+        }
+        val openBrowserBtn = Button(this).apply {
+            text = "Chrome ব্রাউজারে খুলুন"
+            setOnClickListener {
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(getActiveCompanionUrl())))
+                } catch (_: Exception) {
                 }
             }
         }
-        networkCallback = cb
-        cm.registerDefaultNetworkCallback(cb)
+
+        val btnGap = (10 * dp).toInt()
+        errorOverlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#111215"))
+            val sidePad = (24 * dp).toInt()
+            setPadding(sidePad, sidePad, sidePad, sidePad)
+            visibility = View.GONE
+            addView(errorTitleText)
+            addView(errorDetailText)
+            addView(retryBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = btnGap })
+            addView(changeUrlBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = btnGap })
+            addView(clearCacheBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = btnGap })
+            addView(openBrowserBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+
+        rootContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#111215"))
+            addView(webView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            addView(progressBar, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (3 * dp).toInt(), Gravity.TOP))
+            addView(errorOverlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        }
+
+        // Prevent Android 15 (targetSdk 35) edge-to-edge bars from covering app header/input
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, insets ->
+            val sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            view.updatePadding(
+                left = sysBars.left,
+                top = sysBars.top,
+                right = sysBars.right,
+                bottom = sysBars.bottom
+            )
+            insets
+        }
+
+        setContentView(rootContainer)
+        webView.loadUrl(getActiveCompanionUrl())
+
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    runOnUiThread {
+                        if (::webView.isInitialized) {
+                            webView.settings.cacheMode = WebSettings.LOAD_DEFAULT
+                            webView.evaluateJavascript("window.dispatchEvent(new Event('online'))", null)
+                        }
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    runOnUiThread {
+                        if (::webView.isInitialized) {
+                            webView.settings.cacheMode = WebSettings.LOAD_CACHE_ELSE_NETWORK
+                            webView.evaluateJavascript("window.dispatchEvent(new Event('offline'))", null)
+                        }
+                    }
+                }
+            }
+            networkCallback = cb
+            cm.registerDefaultNetworkCallback(cb)
+        } catch (_: Exception) {
+            // Some OEM Android builds restrict default network callbacks; keep app running safely.
+        }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (webView.canGoBack()) {
+                if (::webView.isInitialized && webView.canGoBack()) {
                     webView.goBack()
                 } else if (CompanionBackgroundVoiceService.isRunning) {
                     moveTaskToBack(true)
@@ -1228,6 +1866,10 @@ class MainActivity : AppCompatActivity() {
             unregisterReceiver(bgVoiceReceiver)
         } catch (_: Exception) {
         }
+        try {
+            unregisterReceiver(bgVoiceFocusReceiver)
+        } catch (_: Exception) {
+        }
         networkCallback?.let { cb ->
             try {
                 val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -1244,23 +1886,35 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun requestNeededPermissions() {
+        // Request only essential permissions on first launch so Android 13-15 sideloaded APKs don't hit batch blocks
         val perms = mutableListOf(
-            Manifest.permission.RECORD_AUDIO,
-            Manifest.permission.ACCESS_FINE_LOCATION,
-            Manifest.permission.READ_PHONE_STATE,
-            Manifest.permission.READ_CALL_LOG,
-            Manifest.permission.READ_CONTACTS,
-            Manifest.permission.CALL_PHONE,
-            Manifest.permission.SEND_SMS
+            Manifest.permission.RECORD_AUDIO
         )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            perms.add(Manifest.permission.ANSWER_PHONE_CALLS)
-        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             perms.add(Manifest.permission.BLUETOOTH_CONNECT)
+        }
+        val needed = perms.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (needed.isNotEmpty()) {
+            permissionLauncher.launch(needed.toTypedArray())
+        }
+    }
+
+    private fun requestExtendedPhonePermissions() {
+        val perms = mutableListOf(
+            Manifest.permission.READ_PHONE_STATE,
+            Manifest.permission.READ_CALL_LOG,
+            Manifest.permission.READ_CONTACTS,
+            Manifest.permission.CALL_PHONE,
+            Manifest.permission.SEND_SMS,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            perms.add(Manifest.permission.ANSWER_PHONE_CALLS)
         }
         val needed = perms.filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED

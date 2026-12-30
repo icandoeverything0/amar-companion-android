@@ -34,6 +34,24 @@ class CallStateReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != TelephonyManager.ACTION_PHONE_STATE_CHANGED) return
         val state = intent.getStringExtra(TelephonyManager.EXTRA_STATE) ?: return
+
+        val callPhase = when (state) {
+            TelephonyManager.EXTRA_STATE_RINGING -> "ringing"
+            TelephonyManager.EXTRA_STATE_OFFHOOK -> "offhook"
+            TelephonyManager.EXTRA_STATE_IDLE -> "idle"
+            else -> return
+        }
+
+        // Always notify the background voice service & WebView about call phase transitions
+        // so live voice sessions pause cleanly during phone calls and resume afterward.
+        try {
+            context.sendBroadcast(Intent("com.amarcompanion.CALL_STATE_CHANGED").apply {
+                setPackage(context.packageName)
+                putExtra("state", callPhase)
+            })
+        } catch (_: Exception) {
+        }
+
         if (state != TelephonyManager.EXTRA_STATE_RINGING) return
 
         @Suppress("DEPRECATION")

@@ -5,13 +5,19 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 
 class CompanionBackgroundVoiceService : Service() {
     companion object {
@@ -22,13 +28,55 @@ class CompanionBackgroundVoiceService : Service() {
 
         @Volatile
         var isRunning: Boolean = false
+
+        @Volatile
+        var isPausedForFocus: Boolean = false
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var audioManager: AudioManager? = null
+    private var focusRequest: AudioFocusRequest? = null
+    private var callReceiverRegistered: Boolean = false
+    private var pausedByCall: Boolean = false
+    private var pausedByAudioFocus: Boolean = false
+
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                pausedByAudioFocus = true
+                updateFocusState("audio_focus")
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                pausedByAudioFocus = false
+                updateFocusState("audio_focus_regained")
+            }
+        }
+    }
+
+    private val callStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != "com.amarcompanion.CALL_STATE_CHANGED") return
+            when (intent.getStringExtra("state")) {
+                "ringing", "offhook" -> {
+                    pausedByCall = true
+                    updateFocusState("phone_call")
+                }
+                "idle" -> {
+                    pausedByCall = false
+                    requestVoiceAudioFocus()
+                    updateFocusState("call_ended")
+                }
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         createChannel()
+        registerCallStateListener()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -41,9 +89,98 @@ class CompanionBackgroundVoiceService : Service() {
             return START_NOT_STICKY
         }
         acquireWakeLock()
+        requestVoiceAudioFocus()
         isRunning = true
         broadcastState(true)
         return START_STICKY
+    }
+
+    private fun registerCallStateListener() {
+        if (callReceiverRegistered) return
+        try {
+            ContextCompat.registerReceiver(
+                this,
+                callStateReceiver,
+                IntentFilter("com.amarcompanion.CALL_STATE_CHANGED"),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            callReceiverRegistered = true
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun unregisterCallStateListener() {
+        if (!callReceiverRegistered) return
+        try {
+            unregisterReceiver(callStateReceiver)
+        } catch (_: Exception) {
+        }
+        callReceiverRegistered = false
+    }
+
+    private fun requestVoiceAudioFocus() {
+        val am = audioManager ?: return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(attrs)
+                    .setAcceptsDelayedFocusGain(true)
+                    .setOnAudioFocusChangeListener(audioFocusListener)
+                    .build()
+                focusRequest = req
+                val result = am.requestAudioFocus(req)
+                if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                    pausedByAudioFocus = false
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val result = am.requestAudioFocus(
+                    audioFocusListener,
+                    AudioManager.STREAM_VOICE_CALL,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+                )
+                if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                    pausedByAudioFocus = false
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun abandonVoiceAudioFocus() {
+        val am = audioManager ?: return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                focusRequest?.let { am.abandonAudioFocusRequest(it) }
+                focusRequest = null
+            } else {
+                @Suppress("DEPRECATION")
+                am.abandonAudioFocus(audioFocusListener)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun updateFocusState(reason: String) {
+        val nowPaused = pausedByCall || pausedByAudioFocus
+        isPausedForFocus = nowPaused
+        try {
+            sendBroadcast(Intent("com.amarcompanion.BG_VOICE_FOCUS").apply {
+                setPackage(packageName)
+                putExtra("paused", nowPaused)
+                putExtra("reason", reason)
+            })
+        } catch (_: Exception) {
+        }
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIF_ID, buildNotification())
+        } catch (_: Exception) {
+        }
     }
 
     private fun broadcastState(running: Boolean) {
@@ -91,9 +228,14 @@ class CompanionBackgroundVoiceService : Service() {
             stopIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val statusText = when {
+            pausedByCall -> "Paused during phone call — resumes automatically"
+            pausedByAudioFocus -> "Paused for another audio app"
+            else -> "Background mode ON — tap to talk anytime"
+        }
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Amar Companion Ready")
-            .setContentText("Background mode ON — tap to talk anytime")
+            .setContentText(statusText)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(openPending)
             .addAction(android.R.drawable.ic_btn_speak_now, "Talk Now", openPending)
@@ -138,6 +280,11 @@ class CompanionBackgroundVoiceService : Service() {
 
     private fun stopSelfCleanly() {
         isRunning = false
+        isPausedForFocus = false
+        pausedByCall = false
+        pausedByAudioFocus = false
+        abandonVoiceAudioFocus()
+        unregisterCallStateListener()
         broadcastState(false)
         try {
             if (wakeLock?.isHeld == true) wakeLock?.release()
@@ -155,6 +302,11 @@ class CompanionBackgroundVoiceService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        isPausedForFocus = false
+        pausedByCall = false
+        pausedByAudioFocus = false
+        abandonVoiceAudioFocus()
+        unregisterCallStateListener()
         broadcastState(false)
         try {
             if (wakeLock?.isHeld == true) wakeLock?.release()

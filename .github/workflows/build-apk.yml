@@ -48,16 +48,27 @@ jobs:
           if [ -n "$KEYSTORE_B64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
             echo "Building signed release APK..."
             export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
-            printf '%s' "$KEYSTORE_B64" | base64 -d > "$ANDROID_KEYSTORE_PATH"
+            printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > "$ANDROID_KEYSTORE_PATH"
+            if [ ! -s "$ANDROID_KEYSTORE_PATH" ]; then
+              echo "::error::Decoded keystore file is empty. Check ANDROID_KEYSTORE_BASE64 secret."
+              exit 1
+            fi
+            if ! keytool -list -keystore "$ANDROID_KEYSTORE_PATH" -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" > /dev/null 2>&1; then
+              echo "::error::Keystore validation failed. Verify ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS."
+              rm -f "$ANDROID_KEYSTORE_PATH"
+              exit 1
+            fi
             gradle assembleRelease --no-daemon --stacktrace
             cp app/build/outputs/apk/release/app-release.apk amar-companion-latest.apk
             rm -f "$ANDROID_KEYSTORE_PATH"
             echo "BUILD_VARIANT=release" >> "$GITHUB_ENV"
+            echo "Signing: SIGNED RELEASE"
           else
-            echo "No keystore secrets found; building debug APK (see KEYSTORE_SETUP.md to enable signed releases)..."
+            echo "::warning::Keystore secrets not configured; building debug APK. Add the 4 secrets from KEYSTORE_SETUP.md for signed updates."
             gradle assembleDebug --no-daemon --stacktrace
             cp app/build/outputs/apk/debug/app-debug.apk amar-companion-latest.apk
             echo "BUILD_VARIANT=debug" >> "$GITHUB_ENV"
+            echo "Signing: DEBUG"
           fi
           echo "BUILT_VERSION=1.0.${{ github.run_number }}" >> "$GITHUB_ENV"
       - name: Upload APK Artifact
